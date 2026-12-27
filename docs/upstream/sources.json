@@ -12,17 +12,17 @@
       "watch": {
         "enabled": true,
         "paths": [
-          "tools/install.py",
+          "tools/verify_install.py",
           "tools/package.py",
           "tools/upstream_watch.py",
           ".github/workflows/upstream-watch.yml"
         ]
       },
       "reviewed": {
-        "ref": "0d00397",
-        "sha": "0d00397efafe638ed92c50093e8aa2f4cb728725",
-        "at": "2026-10-19T00:58:36Z",
-        "review": "docs/upstream/reviews/japanese-readability-editor-0d00397.md"
+        "ref": "v0.27.1",
+        "sha": "6c2671743666608b5ca9a50753b4d86697a6efd3",
+        "at": "2026-12-26T13:03:19Z",
+        "review": "docs/upstream/reviews/japanese-readability-editor-v0.27.1.md"
       },
       "adopted": [
         "導入・更新・削除の事前確認、退避、置換の設計(tools/install.py を読んだ。コードは写していない)",
