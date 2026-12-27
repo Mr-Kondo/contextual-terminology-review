@@ -48,7 +48,6 @@ AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
 COMPARE_FILE_CAP, COMPARE_COMMIT_CAP = 300, 250  # ページ指定なしの compare が返す上限
 ISSUE_FILE_LIMIT = 30
-MAX_PATH_QUERIES = 60  # 大きな差の調べ直しで、1つの参考先に使う問い合わせの上限
 LABEL = "upstream"
 MAX_REVIEW_BYTES = 1_000_000
 
@@ -220,26 +219,36 @@ def license_name(meta: dict) -> str:
 
 # ---- check -----------------------------------------------------------------
 
-def changed_since(repo: str, branch: str, head_sha: str, patterns: list, at: str, api):
-    """compare が切れる大きな差で、監視パスに当たるファイルのうち、時刻 at 以降に変更されたものを返す。決められなければ None。
+def watched_tree(repo: str, sha: str, patterns: list, api) -> dict[str, tuple[str, str]] | None:
+    """監視対象のパスとそのモード・オブジェクトSHAを返す。ツリーが打ち切られた場合は None。"""
+    tree = api.get(f"repos/{repo}/git/trees/{sha}?recursive=1")
+    entries, truncated = tree["tree"], tree["truncated"]
+    if not isinstance(entries, list) or not isinstance(truncated, bool):
+        raise ValueError("Git ツリーの応答形式が不正")
+    if truncated:
+        return None
+    paths = {}
+    for entry in entries:
+        path, kind = entry["path"], entry["type"]
+        if not isinstance(path, str) or kind not in ("blob", "commit", "tree"):
+            raise ValueError("Git ツリーのパスまたは種別が不正")
+        if kind != "tree" and relevant(path, patterns):
+            mode, object_sha = entry["mode"], entry["sha"]
+            if not isinstance(mode, str) or not isinstance(object_sha, str):
+                raise ValueError("Git ツリーのモードまたは SHA が不正")
+            paths[path] = (mode, object_sha)
+    return paths
 
-    shortcut: 先頭に残るファイルだけを調べる(基準のあとに消えたファイルは見ない)。パターンが空、ファイルが多すぎる、
-    木が切れているときは None を返し、呼び出し側が truncated として報告する。
-    """
+
+def changed_in_trees(repo: str, base_sha: str, head_sha: str, patterns: list, api) -> list[str] | None:
+    """比較が打ち切られたとき、固定ツリー間の監視パスの差を返す。補完できなければ None。"""
     if not patterns:
         return None
-    tree = api.get(f"repos/{repo}/git/trees/{head_sha}?recursive=1")
-    if tree.get("truncated"):
+    base = watched_tree(repo, base_sha, patterns, api)
+    head = watched_tree(repo, head_sha, patterns, api)
+    if base is None or head is None:
         return None
-    paths = [e["path"] for e in tree.get("tree", []) if e.get("type") == "blob" and relevant(e["path"], patterns)]
-    if len(paths) > MAX_PATH_QUERIES:
-        return None
-    changed = []
-    for path in paths:
-        commits = api.get(f"repos/{repo}/commits?sha={quote(branch)}&path={quote(path)}&since={at}&per_page=1")
-        if commits:
-            changed.append(path)
-    return changed
+    return sorted(path for path in base.keys() | head.keys() if base.get(path) != head.get(path))
 
 
 def inspect_repo(source: dict, api, result: dict) -> None:
@@ -269,13 +278,12 @@ def inspect_repo(source: dict, api, result: dict) -> None:
         patterns = source["watch"].get("paths", [])
         names = [f["filename"] for f in files if touches(f, patterns)]
         if len(files) >= COMPARE_FILE_CAP or result["ahead_by"] > COMPARE_COMMIT_CAP:
-            # compare が切れる(大きな差)ときは、監視パスに当たるファイルを1つずつ、基準の時刻以降の変更で調べ直す。
             result["truncated"] = True
-            narrowed = changed_since(repo, meta["default_branch"], head["sha"], patterns, reviewed["at"], api)
-            if narrowed is None:
+            tree_changes = changed_in_trees(repo, reviewed["sha"], head["sha"], patterns, api)
+            if tree_changes is None:
                 result["reasons"].append("truncated")
             else:
-                names = narrowed
+                names = list(dict.fromkeys(names + tree_changes))
         result["relevant_files"] = [clean(name) for name in names]
         result["relevant_count"] = len(names)
         if names:
