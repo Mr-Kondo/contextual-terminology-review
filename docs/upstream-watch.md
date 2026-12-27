@@ -34,7 +34,7 @@
 ## コマンド
 
 ```bash
-python3 tools/upstream_watch.py check [--only ID ...] [--json FILE]       # 読み取りのみ。gh が要る
+python3 tools/upstream_watch.py check [--only ID ...] [--json FILE]       # 読み取りのみ。gh と補完用の git が要る
 python3 tools/upstream_watch.py notify --report FILE --execute             # 追跡 Issue を作る（--execute なしは何も作らない）
 python3 tools/upstream_watch.py mark-reviewed ID --ref REF --review docs/upstream/reviews/ID-REF.md
 python3 tools/upstream_watch.py add ID --repo OWNER/NAME --role rule-source --paths 'skills/**' [--at ISO | --sha SHA] [--license SPDX]
@@ -43,7 +43,8 @@ python3 tools/upstream_watch.py add ID --repo OWNER/NAME --role rule-source --pa
 - `check` は、取得に失敗した参考先を「更新なし」にしません（`error`、終了コード 2）。基準のコミットが消えていれば `baseline_missing` です。
 - コミットの比較が上限に達したときは、確認済みの基準と最新のコミットの Git ツリーを照合する。監視対象のパスが増減したり、同じパスのモードや SHA が変わったりした場合は、比較で確認済みのパスに加える。
 - 再帰ツリーが打ち切られた側は、同じコミットから非再帰で取得し、監視パターンに一致し得るディレクトリをたどる。非再帰取得の上限は、ルートを含めて片側60件とする。
-- 必要な非再帰ツリーが打ち切られた場合や、上限内に取得が完了しない場合は、比較で確認済みのパスだけを報告する。監視パターンが未指定の場合も同様に、調査が不完全であることを `reasons` の `truncated` で示す。
+- 監視パターンの指定があり、非再帰ツリーの取得が打ち切りや上限で完了しない場合は、旧基準と最新の固定コミットを公開 HTTPS で一時リポジトリに取得する。チェックアウトせず、監視パターンに一致する変更パスを Git で照合する。
+- Git での取得や照合に失敗した場合は、比較 API で確認済みのパスを残して警告する。この場合と監視パターンが未指定の場合は、調査が不完全であることを `reasons` の `truncated` で示す。
 - `mark-reviewed` は、確認の記録がリポジトリの中に実在し、基準（`REF` か短い SHA）に触れているときだけ、基準を進めます。
 - `add` は、現在の先頭（または `--at` 以前、`--sha`）を基準にして、ライセンスを取得して記録します。ライセンスがないと、監視しない設定で登録します。
 
@@ -88,7 +89,7 @@ CI（週に1回）が段階 1 までを行います。段階 2 の解析は、Cl
 
 `tools/upstream_watch.py` は、このプロジェクトの記述を持ちません。登録簿だけを読みます。
 
-1. `tools/upstream_watch.py` と `.github/workflows/upstream-watch.yml` を、対象のリポジトリへ写す（標準ライブラリと `gh` だけで動く）。
+1. `tools/upstream_watch.py` と `.github/workflows/upstream-watch.yml` を、対象のリポジトリへ写す（Python の標準ライブラリ、`gh`、補完用の `git` で動く）。
 2. 空の登録簿 `{"schema_version": 1, "sources": []}` を `docs/upstream/sources.json` に置く（場所は `--sources` で変えられる）。
 3. 参考にしたリポジトリを `add` で登録する。基準は、「今、確認を終えた」時点にする。過去に確認していたなら、`--at` でその時点を指定する。
 4. `docs/upstream/reviews/` に確認の記録を残し、`mark-reviewed` で基準を進める運用にする。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""参考にしたリポジトリの更新を確認する開発用ツール。ネットワークを使う(gh api)。配布物(ZIP)には入らない。
+"""参考にしたリポジトリの更新を確認する開発用ツール。ネットワークを使う(gh api、補完時は git)。配布物(ZIP)には入らない。
 
     upstream_watch.py check   [--only ID ...] [--json FILE]             各参考先の更新を調べる(読み取りのみ)
     upstream_watch.py notify  --report FILE [--repo OWNER/NAME] [--execute]   更新のあった参考先の追跡 Issue を作る
@@ -24,6 +24,7 @@ import argparse
 import datetime
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
@@ -298,6 +300,36 @@ def changed_in_trees(repo: str, base_sha: str, head_sha: str, patterns: list, ap
     return sorted(path for path in base.keys() | head.keys() if base.get(path) != head.get(path))
 
 
+def git_tree_changes(repo: str, base_sha: str, head_sha: str, patterns: list) -> list[str]:
+    """公開上流の固定コミットから、監視パスの差を取得する。"""
+    if not REPO_RE.fullmatch(repo) or any(part in (".", "..") or part.startswith("-") for part in repo.split("/")):
+        raise ValueError("監視先のリポジトリ名が不正")
+    if not all(isinstance(sha, str) and SHA_RE.fullmatch(sha) for sha in (base_sha, head_sha)):
+        raise ValueError("比較するコミットの SHA が不正")
+
+    with TemporaryDirectory() as directory:
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("GIT_") and key not in ("SSH_ASKPASS", "NETRC", "GH_TOKEN", "GITHUB_TOKEN")}
+        env.update(HOME=directory, XDG_CONFIG_HOME=directory, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "--git-dir", directory, "-c", "protocol.allow=never", *args],
+                cwd=directory, env=env, check=True, capture_output=True, timeout=120,
+            ).stdout
+
+        git("init", "--bare", "--template=", "--object-format=sha1")
+        git("-c", "protocol.https.allow=always", "-c", "credential.helper=",
+            "-c", f"core.hooksPath={os.devnull}", "fetch",
+            "--depth=1", "--filter=blob:none", "--no-tags", "--no-recurse-submodules",
+            "--", f"https://github.com/{repo}.git", base_sha, head_sha)
+        paths = git("diff-tree", "--no-commit-id", "-r", "--no-renames", "--ignore-submodules=none",
+                    "--no-ext-diff", "--no-textconv", "--name-only", "-z",
+                    f"{base_sha}^{{commit}}", f"{head_sha}^{{commit}}", "--").decode("utf-8").split("\0")
+    return sorted(path for path in paths if path and relevant(path, patterns))
+
+
 def inspect_repo(source: dict, api, result: dict) -> None:
     repo, reviewed = source["repo"], source["reviewed"]
     meta = api.get(f"repos/{repo}")
@@ -327,6 +359,11 @@ def inspect_repo(source: dict, api, result: dict) -> None:
         if len(files) >= COMPARE_FILE_CAP or result["ahead_by"] > COMPARE_COMMIT_CAP:
             result["truncated"] = True
             tree_changes = changed_in_trees(repo, reviewed["sha"], head["sha"], patterns, api)
+            if tree_changes is None and patterns:
+                try:
+                    tree_changes = git_tree_changes(repo, reviewed["sha"], head["sha"], patterns)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    result["warnings"].append("Git でも監視パスの照合を完了できなかった")
             if tree_changes is None:
                 result["reasons"].append("truncated")
             else:
