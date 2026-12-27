@@ -47,6 +47,7 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
 COMPARE_FILE_CAP, COMPARE_COMMIT_CAP = 300, 250  # ページ指定なしの compare が返す上限
+MAX_NONRECURSIVE_TREE_REQUESTS = 60  # 片側のルートを含む
 ISSUE_FILE_LIMIT = 30
 LABEL = "upstream"
 MAX_REVIEW_BYTES = 1_000_000
@@ -219,24 +220,70 @@ def license_name(meta: dict) -> str:
 
 # ---- check -----------------------------------------------------------------
 
-def watched_tree(repo: str, sha: str, patterns: list, api) -> dict[str, tuple[str, str]] | None:
-    """監視対象のパスとそのモード・オブジェクトSHAを返す。ツリーが打ち切られた場合は None。"""
-    tree = api.get(f"repos/{repo}/git/trees/{sha}?recursive=1")
+def tree_entries(tree: dict) -> list | None:
     entries, truncated = tree["tree"], tree["truncated"]
     if not isinstance(entries, list) or not isinstance(truncated, bool):
         raise ValueError("Git ツリーの応答形式が不正")
-    if truncated:
-        return None
-    paths = {}
+    return None if truncated else entries
+
+
+def tree_items(entries: list, prefix: str | None = None):
     for entry in entries:
         path, kind = entry["path"], entry["type"]
         if not isinstance(path, str) or kind not in ("blob", "commit", "tree"):
             raise ValueError("Git ツリーのパスまたは種別が不正")
+        if prefix is not None:
+            if path in ("", ".", "..") or "/" in path:
+                raise ValueError("非再帰 Git ツリーのパスが不正")
+            path = prefix + path
+        yield path, kind, entry
+
+
+def tree_signature(entry: dict) -> tuple[str, str]:
+    mode, object_sha = entry["mode"], entry["sha"]
+    if not isinstance(mode, str) or not isinstance(object_sha, str):
+        raise ValueError("Git ツリーのモードまたは SHA が不正")
+    return mode, object_sha
+
+
+def walk_watched_tree(endpoint: str, sha: str, patterns: list, api) -> dict[str, tuple[str, str]] | None:
+    """監視範囲だけを非再帰で取得する。打ち切りや取得上限で未完了なら None。"""
+    prefixes = [(re.split(r"[*?\[]", pattern, maxsplit=1)[0], pattern) for pattern in patterns]
+    pending = [("", sha)]
+    paths = {}
+    for _ in range(MAX_NONRECURSIVE_TREE_REQUESTS):
+        prefix, tree_sha = pending.pop()
+        entries = tree_entries(api.get(f"{endpoint}/{tree_sha}"))
+        if entries is None:
+            return None
+        for path, kind, entry in tree_items(entries, prefix):
+            if kind != "tree":
+                if relevant(path, patterns):
+                    paths[path] = tree_signature(entry)
+                continue
+            child_prefix = path + "/"
+            # fnmatchcase のワイルドカードはスラッシュをまたいで一致し得る。
+            if any(literal.startswith(child_prefix) or
+                   (literal != pattern and child_prefix.startswith(literal)) for literal, pattern in prefixes):
+                child_sha = entry["sha"]
+                if not isinstance(child_sha, str) or not SHA_RE.fullmatch(child_sha):
+                    raise ValueError("子 Git ツリーの SHA が不正")
+                pending.append((child_prefix, child_sha))
+        if not pending:
+            return paths
+    return None
+
+
+def watched_tree(repo: str, sha: str, patterns: list, api) -> dict[str, tuple[str, str]] | None:
+    """監視対象のパスとそのモード・オブジェクトSHAを返す。補完できなければ None。"""
+    endpoint = f"repos/{repo}/git/trees"
+    entries = tree_entries(api.get(f"{endpoint}/{sha}?recursive=1"))
+    if entries is None:
+        return walk_watched_tree(endpoint, sha, patterns, api)
+    paths = {}
+    for path, kind, entry in tree_items(entries):
         if kind != "tree" and relevant(path, patterns):
-            mode, object_sha = entry["mode"], entry["sha"]
-            if not isinstance(mode, str) or not isinstance(object_sha, str):
-                raise ValueError("Git ツリーのモードまたは SHA が不正")
-            paths[path] = (mode, object_sha)
+            paths[path] = tree_signature(entry)
     return paths
 
 
